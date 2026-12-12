@@ -575,7 +575,7 @@ async fn a_loaded_module_uses_only_its_invocation_storage_address() {
                 "timer": { "enabled": false }
             }),
         )
-        .unwrap();
+        .unwrap_or_else(|error| stale_library(&error));
     modules.ensure_ready(names::INTERFACE).await.unwrap();
     let client = Connection::connect(bus.connect().await.unwrap())
         .await
@@ -613,16 +613,49 @@ async fn a_loaded_module_uses_only_its_invocation_storage_address() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Fail a module load with how to fix the usual local cause: the newest
+/// library is a `static-link` build, which has no dynamic module exports.
+#[cfg(all(target_os = "linux", not(feature = "static-link")))]
+fn stale_library(error: &dyn std::fmt::Debug) -> ! {
+    panic!(
+        "the test cdylib did not load ({error:?}); if an --all-features build \
+         is newer, run `cargo clean -p tinyeventqueues` and test again"
+    )
+}
+
+/// The cdylib Cargo built with this test binary. The test binary sits in the
+/// profile's `deps/` directory below the library, or, with newer Cargo
+/// layouts, in its own `build/tinyeventqueues/<hash>/` directory next to
+/// libraries built with other feature sets. The library is built before the
+/// test binary, so the newest candidate not newer than the test binary is the
+/// one from its build.
+#[cfg(all(target_os = "linux", not(feature = "static-link")))]
+fn built_library(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    const NAME: &str = "libtinyeventqueues.so";
+    let linked_at = std::fs::metadata(exe).ok()?.modified().ok()?;
+    let mut candidates = Vec::new();
+    for dir in exe.parent()?.ancestors() {
+        candidates.push(dir.join(NAME));
+        if let Ok(builds) = std::fs::read_dir(dir.join("build").join("tinyeventqueues")) {
+            for build in builds.flatten() {
+                candidates.push(build.path().join(NAME));
+                candidates.push(build.path().join("out").join(NAME));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .filter(|(modified, _)| *modified <= linked_at)
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
+}
+
 /// Stage a caller-selected build as operator-trusted test input, never a release pin.
 #[cfg(all(target_os = "linux", not(feature = "static-link")))]
 fn trusted_module_artifact(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let source = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("libtinyeventqueues.so");
+    let exe = std::env::current_exe().unwrap();
+    let source = built_library(&exe).unwrap_or_else(|| exe.with_file_name("libtinyeventqueues.so"));
     assert!(
         source.is_file(),
         "test cdylib is missing: {}",
@@ -675,7 +708,7 @@ async fn a_loaded_module_uses_its_attested_storage_callback() {
             &binding,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| stale_library(&error));
     modules.ensure_ready(names::INTERFACE).await.unwrap();
     let client = Connection::connect(bus.connect().await.unwrap())
         .await
@@ -708,4 +741,46 @@ async fn a_loaded_module_uses_its_attested_storage_callback() {
     );
     served.shutdown().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A dead item redriven through the service is reported as redriven, and the
+/// timer is woken so the work does not wait for the next scheduled pass.
+#[tokio::test]
+async fn redriving_a_dead_item_through_the_service_reports_it() {
+    let fixture = crate::test_support::Fixture::new();
+    let pipeline = fixture.pipeline().await;
+    let resolved = pipeline.queues();
+    let lane = resolved
+        .lane(tinyeventqueues_bus::Lane::Interactive)
+        .name
+        .clone();
+    let parked = json!({
+        "origin": lane,
+        "reason": "host rejected",
+        "attempt": 3,
+        "group": "c",
+        "events": [tinyeventqueues_bus::EventRef::new("s", "1")],
+        "payload": {"events": [{"source": "s", "event_id": "1"}]},
+    });
+    fixture
+        .queues
+        .enqueue(
+            &resolved.dead.name,
+            &[crate::ports::NewMessage::new(parked)],
+        )
+        .await
+        .unwrap();
+    pipeline.drain().await.unwrap();
+    let id = pipeline.list_dead(10).await.unwrap()[0].id.clone();
+    let service = EventQueuesService {
+        pipeline,
+        wake: Wake::default(),
+    };
+
+    let response = service
+        .redrive(RedriveRequest::new(id.as_str()))
+        .await
+        .unwrap();
+
+    assert!(response.redriven);
 }
